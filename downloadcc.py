@@ -41,7 +41,7 @@ WORKSPACE_DIR = r"d:\Downloads\Videos"
 if not os.path.exists(WORKSPACE_DIR):
     WORKSPACE_DIR = os.path.join(os.path.expanduser('~'), 'Downloads')
 
-VERSION = "3.5"
+VERSION = "4.0"
 
 # Parallel Queue Concurrency Configurations
 MAX_PARALLEL_DOWNLOADS = 3
