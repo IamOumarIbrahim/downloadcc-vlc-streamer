@@ -1,8 +1,19 @@
 import urllib.request
 import urllib.parse
 import json
+import os
 import re
 import html
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+_ACCEL_BIN = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "rust_accel",
+    "target",
+    "release",
+    "downloadcc-accel" + (".exe" if os.name == "nt" else ""),
+)
 
 def normalize_string(text):
     text = text.lower()
@@ -226,59 +237,81 @@ def search_yts(query):
 
 def search_movies(query):
     """
-    Search for movies on apibay.org (The Pirate Bay API)
-    Filters results by category 201 (Movies) and 207 (HD - Movies)
+    Search for movies using the Rust accelerator (strict 2.8s parallel race across
+    Knaben, apibay, and YTS), falling back to Python only if the binary is missing.
     """
-    url = f"https://apibay.org/q.php?q={urllib.parse.quote(query)}"
-    results = query_api(url)
-    if not results or not isinstance(results, list) or (len(results) == 1 and results[0].get('id') == '0'):
-        results = search_via_proxies(query)
-        
-    # Fallback to YTS & SolidTorrents if results are empty or low
-    if not results or not isinstance(results, list) or len(results) < 3 or (len(results) == 1 and results[0].get('id') == '0'):
-        fallback_results = []
-        
+    raw_results = []
+    if os.path.isfile(_ACCEL_BIN) and os.access(_ACCEL_BIN, os.X_OK):
         try:
-            yts_res = search_yts(query)
-            if yts_res:
-                fallback_results.extend(yts_res)
+            proc = subprocess.run(
+                [_ACCEL_BIN, "search-movies", query],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, list):
+                    raw_results = parsed
         except Exception:
-            pass
-            
-        try:
-            solid_res = search_solidtorrents(query)
-            if solid_res:
-                fallback_results.extend(solid_res)
-        except Exception:
-            pass
-            
-        if fallback_results:
-            if not results or (len(results) == 1 and results[0].get('id') == '0'):
-                results = fallback_results
-            else:
-                results.extend(fallback_results)
-                
-    if not results or not isinstance(results, list) or (len(results) == 1 and results[0].get('id') == '0'):
+            raw_results = []
+    else:
+        def _fetch_apibay():
+            url = f"https://apibay.org/q.php?q={urllib.parse.quote(query)}"
+            res = query_api(url)
+            if not res or not isinstance(res, list) or (len(res) == 1 and res[0].get('id') == '0'):
+                return []
+            return res
+
+        def _fetch_yts():
+            try:
+                return search_yts(query) or []
+            except Exception:
+                return []
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(_fetch_apibay),
+                executor.submit(_fetch_yts),
+            ]
+            for fut in as_completed(futures):
+                try:
+                    batch = fut.result()
+                    if batch:
+                        raw_results.extend(batch)
+                except Exception:
+                    pass
+
+    if not raw_results:
         return []
-        
-    movies = []
-    for item in results:
-        cat = item.get('category', '')
+
+    # Deduplicate by info_hash, keeping the entry with the highest seeder count
+    deduped = {}
+    for item in raw_results:
+        cat = str(item.get('category', ''))
         # 201: Movies, 202: Movies DVDR, 207: HD - Movies
         if cat in ['201', '202', '207'] and is_correct_title(item.get('name', ''), query):
+            ih = (item.get('info_hash') or '').upper()
+            if not ih:
+                continue
+            seeders = int(item.get('seeders', 0))
+            if ih in deduped and deduped[ih]['seeders'] >= seeders:
+                continue
             size_bytes = int(item.get('size', 0))
             size_gb = size_bytes / (1024 * 1024 * 1024)
-            
-            movies.append({
+            deduped[ih] = {
                 'id': item.get('id'),
                 'title': item.get('name'),
-                'info_hash': item.get('info_hash'),
+                'info_hash': ih,
                 'size_gb': f"{size_gb:.2f} GB",
-                'seeders': int(item.get('seeders', 0)),
+                'seeders': seeders,
                 'leechers': int(item.get('leechers', 0)),
                 'type': 'movie',
-                'size': size_bytes
-            })
+                'size': size_bytes,
+                'trackers': list(item.get('trackers') or []),
+            }
+
+    movies = list(deduped.values())
             
     # Filter out dead torrents if any seeded torrents exist to avoid metadata hangs
     if movies:
@@ -328,6 +361,32 @@ def search_movies(query):
     movies.sort(key=lambda x: (x.get('score', 0), x['seeders']), reverse=True)
     return movies
 
+def search_tv_fast(query):
+    """
+    Search for TV torrents using the Rust accelerator (strict 2.8s parallel race
+    across Knaben TV and apibay), falling back to apibay only if binary is missing.
+    """
+    if os.path.isfile(_ACCEL_BIN) and os.access(_ACCEL_BIN, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [_ACCEL_BIN, "search-tv", query],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, list):
+                    return parsed
+        except Exception:
+            pass
+    url = f"https://apibay.org/q.php?q={urllib.parse.quote(query)}"
+    res = query_api(url)
+    if not res or not isinstance(res, list) or (len(res) == 1 and res[0].get('id') == '0'):
+        return []
+    return res
+
+
 def find_best_episode_torrent(show_name, season, episode, all_candidates=False, imdb_id=None):
     """
     Finds the best torrent for a specific show episode (e.g. S01E01)
@@ -339,25 +398,9 @@ def find_best_episode_torrent(show_name, season, episode, all_candidates=False, 
         valid_torrents = find_torrents_from_eztv(imdb_id, season, episode)
         
     if not valid_torrents:
-        # Search formats: "Show Name S01E01"
+        # Search formats: "Show Name S01E01" using fast Rust parallel TV search
         query = f"{show_name} S{season:02d}E{episode:02d}"
-        url = f"https://apibay.org/q.php?q={urllib.parse.quote(query)}"
-        
-        results = query_api(url)
-        if not results or not isinstance(results, list) or (len(results) == 1 and results[0].get('id') == '0'):
-            results = search_via_proxies(query)
-            
-        # Fallback to SolidTorrents if results are empty or low
-        if not results or not isinstance(results, list) or len(results) < 3 or (len(results) == 1 and results[0].get('id') == '0'):
-            try:
-                solid_res = search_solidtorrents(query)
-                if solid_res:
-                    if not results or (len(results) == 1 and results[0].get('id') == '0'):
-                        results = solid_res
-                    else:
-                        results.extend(solid_res)
-            except Exception:
-                pass
+        results = search_tv_fast(query)
             
         if results and isinstance(results, list) and not (len(results) == 1 and results[0].get('id') == '0'):
             # Pattern to match current season and episode

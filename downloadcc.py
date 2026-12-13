@@ -2,8 +2,12 @@ import os
 import sys
 import re
 import time
+import atexit
 import shutil
 import ctypes
+import logging
+import subprocess
+from logging.handlers import RotatingFileHandler
 import urllib.parse
 import json
 import tempfile
@@ -11,6 +15,12 @@ import libtorrent as lt
 import requests
 import search_engine
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # Enable Windows Console Virtual Terminal Processing for ANSI colors
 try:
@@ -35,16 +45,43 @@ VERSION = "3.5"
 
 # Parallel Queue Concurrency Configurations
 MAX_PARALLEL_DOWNLOADS = 3
+_state_lock = threading.Lock()
+_queue_lock = threading.Lock()
 global_progress = {}
 global_results = {}
 global_errors = {}
-
 
 
 # Queue Paths
 QUEUE_DIR = os.path.join(os.path.expanduser('~'), '.downloadcc')
 QUEUE_PATH = os.path.join(QUEUE_DIR, 'queue.json')
 LOCK_PATH = os.path.join(QUEUE_DIR, 'downloadcc.lock')
+LOG_PATH = os.path.join(QUEUE_DIR, 'downloadcc.log')
+
+
+def _setup_logger():
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    log = logging.getLogger("downloadcc")
+    if not log.handlers:
+        log.setLevel(logging.INFO)
+        try:
+            handler = RotatingFileHandler(LOG_PATH, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            log.addHandler(handler)
+        except Exception:
+            log.addHandler(logging.NullHandler())
+    return log
+
+
+logger = _setup_logger()
+
+
+def get_staging_dir(dest_workspace, info_hash, item_id=""):
+    """Key staging folders by info_hash so interrupted downloads resume from disk."""
+    clean_hash = re.sub(r'[^a-fA-F0-9]', '', str(info_hash or ''))
+    if len(clean_hash) >= 12:
+        return os.path.join(dest_workspace, f"staging_{clean_hash[:12].lower()}")
+    return os.path.join(dest_workspace, f"staging_temp_{item_id or int(time.time())}")
 
 def init_queue_dir():
     os.makedirs(QUEUE_DIR, exist_ok=True)
@@ -61,38 +98,41 @@ class QueueReadError(Exception):
     pass
 
 def load_queue():
-    init_queue_dir()
-    last_error = None
-    # Windows can briefly lock the file while another process replaces it.
-    for attempt in range(5):
-        try:
-            with open(QUEUE_PATH, 'r') as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get('queue'), list):
-                return data
-            last_error = "unexpected file format"
-        except (OSError, ValueError) as e:
-            last_error = e
-        time.sleep(0.1)
-    # Never fall back to an empty queue: the next save would erase the real one.
-    raise QueueReadError(f"Could not read {QUEUE_PATH}: {last_error}. The file was left unchanged.")
-
-def save_queue(q_data):
-    init_queue_dir()
-    try:
-        temp_path = f"{QUEUE_PATH}.{os.getpid()}.tmp"
-        with open(temp_path, 'w') as f:
-            json.dump(q_data, f, indent=2)
+    with _queue_lock:
+        init_queue_dir()
+        last_error = None
+        # Windows can briefly lock the file while another process replaces it.
         for attempt in range(5):
             try:
-                os.replace(temp_path, QUEUE_PATH)
-                break
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.1)
-    except Exception as e:
-        print(f"Error saving queue: {e}")
+                with open(QUEUE_PATH, 'r') as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get('queue'), list):
+                    return data
+                last_error = "unexpected file format"
+            except (OSError, ValueError) as e:
+                last_error = e
+            time.sleep(0.1)
+        # Never fall back to an empty queue: the next save would erase the real one.
+        raise QueueReadError(f"Could not read {QUEUE_PATH}: {last_error}. The file was left unchanged.")
+
+def save_queue(q_data):
+    with _queue_lock:
+        init_queue_dir()
+        try:
+            temp_path = f"{QUEUE_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(temp_path, 'w') as f:
+                json.dump(q_data, f, indent=2)
+            for attempt in range(5):
+                try:
+                    os.replace(temp_path, QUEUE_PATH)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.1)
+        except Exception as e:
+            logger.error("Error saving queue: %s", e)
+            print(f"Error saving queue: {e}")
 
 _lock_file = None
 
@@ -100,6 +140,17 @@ def acquire_lock():
     global _lock_file
     init_queue_dir()
     try:
+        if fcntl is not None:
+            f = open(LOCK_PATH, 'w')
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                return False
+            f.write(str(os.getpid()))
+            f.flush()
+            _lock_file = f
+            return True
         if os.path.exists(LOCK_PATH):
             try:
                 os.remove(LOCK_PATH)
@@ -109,24 +160,35 @@ def acquire_lock():
         _lock_file.write(str(os.getpid()))
         _lock_file.flush()
         return True
-    except:
+    except Exception as e:
+        logger.debug("acquire_lock failed: %s", e)
         return False
 
 def release_lock():
     global _lock_file
     if _lock_file:
         try:
+            if fcntl is not None:
+                fcntl.flock(_lock_file.fileno(), fcntl.LOCK_UN)
             _lock_file.close()
             if os.path.exists(LOCK_PATH):
                 os.remove(LOCK_PATH)
-        except:
-            pass
+        except Exception as e:
+            logger.debug("release_lock error: %s", e)
         _lock_file = None
 
 def is_downloader_running():
     lock_path = os.path.join(QUEUE_DIR, 'downloadcc.lock')
     if not os.path.exists(lock_path):
         return False
+    if fcntl is not None:
+        try:
+            with open(lock_path, 'a+') as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return True
     try:
         temp_rename_path = lock_path + ".test"
         os.rename(lock_path, temp_rename_path)
@@ -180,7 +242,7 @@ def get_compatibility_badge(item):
     size_str = item.get('size_gb', '0 GB')
     try:
         size_gb = float(size_str.split()[0])
-    except:
+    except Exception:
         size_gb = 0.0
         
     is_x265 = any(codec in name for codec in ['x265', 'h265', 'hevc', 'av1', '10bit', '10-bit'])
@@ -225,26 +287,15 @@ def search_season_pack(show_title, season_num=None, max_season=None):
         ]
         
     all_results = []
-    for q in queries:
-        url = f"https://apibay.org/q.php?q={urllib.parse.quote(q)}"
-        results = search_engine.query_api(url)
-        if not results or not isinstance(results, list) or (len(results) == 1 and results[0].get('id') == '0'):
-            results = search_engine.search_via_proxies(q)
-        
-        # Fallback to SolidTorrents if results are empty or low
-        if not results or len(results) < 3:
+    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as executor:
+        futures = [executor.submit(search_engine.search_tv_fast, q) for q in queries]
+        for fut in as_completed(futures):
             try:
-                solid_res = search_engine.search_solidtorrents(q)
-                if solid_res:
-                    if not results or (len(results) == 1 and results[0].get('id') == '0'):
-                        results = solid_res
-                    else:
-                        results.extend(solid_res)
-            except Exception:
-                pass
-                
-        if results and isinstance(results, list):
-            all_results.extend(results)
+                results = fut.result()
+                if results and isinstance(results, list):
+                    all_results.extend(results)
+            except Exception as e:
+                logger.debug("search_season_pack query failed: %s", e)
             
     valid_torrents = []
     for item in all_results:
@@ -346,26 +397,29 @@ def search_season_pack(show_title, season_num=None, max_season=None):
     return best
 
 def record_error(item_id, msg):
+    logger.warning("Item %s error: %s", item_id or "cli", msg)
     if item_id:
-        global_errors.setdefault(item_id, []).append(msg)
+        with _state_lock:
+            global_errors.setdefault(item_id, []).append(msg)
         log_status(item_id, msg)
     else:
         print(f"\033[1;31m[!] {msg}\033[0m")
 
 def log_status(item_id, msg, progress=None, speed=None, peers=None, eta=None):
     if item_id:
-        if item_id not in global_progress:
-            global_progress[item_id] = {}
-        if msg:
-            global_progress[item_id]['status_msg'] = msg
-        if progress is not None:
-            global_progress[item_id]['progress'] = progress
-        if speed is not None:
-            global_progress[item_id]['speed_mb'] = speed
-        if peers is not None:
-            global_progress[item_id]['peers'] = peers
-        if eta is not None:
-            global_progress[item_id]['eta'] = eta
+        with _state_lock:
+            if item_id not in global_progress:
+                global_progress[item_id] = {}
+            if msg:
+                global_progress[item_id]['status_msg'] = msg
+            if progress is not None:
+                global_progress[item_id]['progress'] = progress
+            if speed is not None:
+                global_progress[item_id]['speed_mb'] = speed
+            if peers is not None:
+                global_progress[item_id]['peers'] = peers
+            if eta is not None:
+                global_progress[item_id]['eta'] = eta
     else:
         if msg and progress is None:
             print(msg)
@@ -375,78 +429,327 @@ def log_status(item_id, msg, progress=None, speed=None, peers=None, eta=None):
             eta_str = f"| ETA: {eta}" if eta is not None else ""
             print(f"\rProgress: {progress:.2f}% {speed_str}{peers_str}{eta_str}", end="", flush=True)
 
-def download_torrent(info_hash, torrent_name, target_dir, staging_dir, item_id=None):
+_shared_session = None
+_session_lock = threading.Lock()
+DHT_STATE_PATH = os.path.join(QUEUE_DIR, 'dht_state.bin')
+TORRENT_CACHE_DIR = os.path.join(QUEUE_DIR, 'torrent_cache')
+_ACCEL_BIN = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "rust_accel",
+    "target",
+    "release",
+    "downloadcc-accel" + (".exe" if os.name == "nt" else ""),
+)
+
+DEFAULT_TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://opentracker.io:6969/announce",
+    "http://tracker.openbittorrent.com:80/announce",
+]
+
+
+def save_session_state():
+    """Persist the warm DHT routing table to disk so future launches connect immediately."""
+    global _shared_session
+    with _session_lock:
+        if _shared_session is None:
+            return
+        try:
+            os.makedirs(QUEUE_DIR, exist_ok=True)
+            sp = _shared_session.session_state(lt.save_state_flags_t.save_dht_state)
+            buf = lt.write_session_params_buf(sp)
+            tmp = DHT_STATE_PATH + ".tmp"
+            with open(tmp, 'wb') as f:
+                f.write(buf)
+            os.replace(tmp, DHT_STATE_PATH)
+        except Exception as e:
+            logger.debug("Could not save DHT state: %s", e)
+
+
+atexit.register(save_session_state)
+
+
+def get_shared_session():
+    """Return a single persistent, high-throughput libtorrent session with warm persisted DHT."""
+    global _shared_session
+    with _session_lock:
+        if _shared_session is None:
+            cfg = load_config()
+            upload_kbps = int(cfg.get('upload_limit_kbps', 0) or 0)
+            settings = {
+                'listen_interfaces': '0.0.0.0:0,[::]:0',
+                'enable_upnp': True,
+                'enable_natpmp': True,
+                'enable_dht': True,
+                'enable_lsd': True,
+                'dht_bootstrap_nodes': 'router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401',
+                'download_rate_limit': 0,
+                'upload_rate_limit': upload_kbps * 1024 if upload_kbps > 0 else 0,
+                'connections_limit': 600,
+                'connection_speed': 60,
+                'active_downloads': 10,
+                'active_limit': 20,
+                'mixed_mode_algorithm': 0,  # prefer_tcp: avoid uTP Wi-Fi jitter throttling TCP
+                'rate_limit_ip_overhead': False,
+                'allow_multiple_connections_per_ip': True,
+                'peer_connect_timeout': 5,
+                'strict_end_game_mode': True,
+                'request_queue_time': 5,
+                'max_out_request_queue': 1500,
+                'max_allowed_in_request_queue': 2000,
+                'recv_socket_buffer_size': 1024 * 1024,
+                'send_socket_buffer_size': 1024 * 1024,
+                'send_buffer_watermark': 3 * 1024 * 1024,
+                'send_buffer_low_watermark': 1 * 1024 * 1024,
+                'send_buffer_watermark_factor': 150,
+                'aio_threads': 8,
+                'checking_mem_usage': 256,
+                'announce_to_all_trackers': True,
+                'announce_to_all_tiers': True,
+                'alert_mask': 0,
+            }
+            if os.path.exists(DHT_STATE_PATH):
+                try:
+                    with open(DHT_STATE_PATH, 'rb') as f:
+                        sp = lt.read_session_params(f.read())
+                    sp.settings = settings
+                    _shared_session = lt.session(sp)
+                    return _shared_session
+                except Exception as e:
+                    logger.debug("Could not restore DHT state, starting fresh: %s", e)
+            _shared_session = lt.session(settings)
+        return _shared_session
+
+
+def get_best_trackers(extra_trackers=None):
+    """Merge torrent-specific swarm trackers with live probed trackers and defaults."""
+    cache_path = os.path.join(QUEUE_DIR, 'live_trackers.json')
+    trackers = []
+    for tr in (extra_trackers or []):
+        if tr and tr not in trackers:
+            trackers.append(tr)
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'r') as f:
+                data = json.load(f)
+            if isinstance(data, list) and data:
+                for tr in data:
+                    if tr not in trackers:
+                        trackers.append(tr)
+        except Exception as e:
+            logger.debug("Could not read live_trackers.json: %s", e)
+    for tr in DEFAULT_TRACKERS:
+        if tr not in trackers:
+            trackers.append(tr)
+    return trackers[:30]
+
+
+def _try_fetch_cached_torrent(info_hash):
+    """Fetch a .torrent file via Rust HTTPS cache (<1.5s) to skip 5-30s magnet metadata wait."""
+    clean = re.sub(r'[^a-fA-F0-9]', '', str(info_hash or '')).upper()
+    if len(clean) != 40:
+        return None
+    os.makedirs(TORRENT_CACHE_DIR, exist_ok=True)
+    cached_path = os.path.join(TORRENT_CACHE_DIR, f"{clean}.torrent")
+    if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 100:
+        return cached_path
+    if os.path.isfile(_ACCEL_BIN) and os.access(_ACCEL_BIN, os.X_OK):
+        try:
+            res = subprocess.run(
+                [_ACCEL_BIN, "fetch-torrent", clean, cached_path],
+                capture_output=True,
+                text=True,
+                timeout=2.2,
+            )
+            if res.returncode == 0 and os.path.isfile(cached_path):
+                return cached_path
+        except Exception as e:
+            logger.debug("fetch-torrent miss for %s: %s", clean, e)
+    return None
+
+
+def _apply_streaming_piece_priorities(handle, tor_info, staging_dir):
+    """Prioritize first 5 & last 3 pieces of the largest video file so MP4 moov atoms arrive first."""
+    try:
+        fs = tor_info.files()
+        video_exts = {'.mp4', '.mkv', '.avi', '.m4v', '.mov'}
+        best_idx = -1
+        best_size = 0
+        for i in range(fs.num_files()):
+            rel = fs.file_path(i)
+            if os.path.splitext(rel)[1].lower() in video_exts and fs.file_size(i) > best_size:
+                best_size = fs.file_size(i)
+                best_idx = i
+        if best_idx < 0:
+            return None
+        piece_len = tor_info.piece_length()
+        num_pieces = tor_info.num_pieces()
+        offset = fs.file_offset(best_idx)
+        first_piece = offset // piece_len
+        last_piece = min(num_pieces - 1, (offset + best_size - 1) // piece_len)
+        for p in range(first_piece, min(first_piece + 5, last_piece + 1)):
+            handle.piece_priority(p, 7)
+        for p in range(max(first_piece, last_piece - 2), last_piece + 1):
+            handle.piece_priority(p, 7)
+        return os.path.join(staging_dir, fs.file_path(best_idx))
+    except Exception as e:
+        logger.debug("Could not set streaming piece priorities: %s", e)
+        return None
+
+
+def _apply_video_only_priorities(handle, tor_info):
+    """Set priority 0 on non-video and sample files so we don't waste bandwidth on junk."""
+    try:
+        fs = tor_info.files()
+        num_files = fs.num_files()
+        if num_files <= 1:
+            return
+        video_exts = {'.mp4', '.mkv', '.avi', '.m4v', '.mov'}
+        priorities = []
+        wanted_count = 0
+        for i in range(num_files):
+            rel_path = fs.file_path(i)
+            ext = os.path.splitext(rel_path)[1].lower()
+            stem = os.path.splitext(os.path.basename(rel_path))[0].lower()
+            parent = os.path.basename(os.path.dirname(rel_path)).lower()
+            is_sample = (
+                (parent == 'sample' or bool(re.search(r'^sample([\W_]|$)|(^|[\W_])sample$', stem)))
+                and fs.file_size(i) < 300 * 1024 * 1024
+            )
+            if ext in video_exts and not is_sample:
+                priorities.append(4)
+                wanted_count += 1
+            else:
+                priorities.append(0)
+        if wanted_count > 0:
+            handle.prioritize_files(priorities)
+    except Exception:
+        pass
+
+
+def download_torrent(
+    info_hash,
+    torrent_name,
+    target_dir,
+    staging_dir,
+    item_id=None,
+    sequential=False,
+    cancel_event=None,
+    extra_trackers=None,
+    has_backups=False,
+    on_video_ready=None,
+):
     os.makedirs(staging_dir, exist_ok=True)
-    ses = lt.session({
-        'listen_interfaces': '0.0.0.0:6881',
-        'enable_upnp': True,
-        'enable_natpmp': True,
-        'enable_dht': True,
-        'enable_lsd': True,
-        'dht_bootstrap_nodes': 'router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401',
-        'download_rate_limit': 0,
-        'upload_rate_limit': 0,
-        'connections_limit': 300
-    })
-    
-    trackers = [
-        "udp://tracker.opentrackr.org:1337/announce",
-        "udp://open.stealth.si:80/announce",
-        "udp://tracker.torrent.eu.org:451/announce",
-        "udp://tracker.openbittorrent.com:6969/announce",
-        "udp://open.demonii.com:1337/announce",
-        "udp://explodie.org:6969/announce",
-        "udp://exodus.desync.com:6969/announce",
-        "udp://tracker.moeking.me:6969/announce",
-        "http://tracker.openbittorrent.com:80/announce"
-    ]
-    tr_params = "".join(f"&tr={urllib.parse.quote(tr)}" for tr in trackers)
-    magnet_link = (
-        f"magnet:?xt=urn:btih:{info_hash}"
-        f"&dn={urllib.parse.quote(torrent_name)}"
-        f"{tr_params}"
-    )
-    
-    params = lt.parse_magnet_uri(magnet_link)
+    ses = get_shared_session()
+
+    trackers = get_best_trackers(extra_trackers=extra_trackers)
+    cached_torrent = _try_fetch_cached_torrent(info_hash)
+
+    params = None
+    if cached_torrent:
+        try:
+            ti = lt.torrent_info(cached_torrent)
+            params = lt.add_torrent_params()
+            params.ti = ti
+            params.trackers = trackers
+            log_status(item_id, "Metadata ready (cached)")
+        except Exception as e:
+            logger.debug("Cached .torrent invalid for %s: %s", info_hash, e)
+            params = None
+
+    if params is None:
+        tr_params = "".join(f"&tr={urllib.parse.quote(tr)}" for tr in trackers)
+        magnet_link = (
+            f"magnet:?xt=urn:btih:{info_hash}"
+            f"&dn={urllib.parse.quote(torrent_name)}"
+            f"{tr_params}"
+        )
+        params = lt.parse_magnet_uri(magnet_link)
+
     params.save_path = staging_dir
-    
+    if sequential:
+        params.flags |= lt.torrent_flags.sequential_download
+
     if not item_id:
         print(f"\n\033[1;34m[*] Connecting to peers and fetching metadata...\033[0m")
-    log_status(item_id, "Connecting to peers")
+    if not cached_torrent:
+        log_status(item_id, "Connecting to peers")
     handle = ses.add_torrent(params)
-    
+
+    meta_timeout = 35 if has_backups else 120
+    stall_timeout = 45 if has_backups else 90
+    stall_floor = 15 * 1024 if has_backups else 5 * 1024
+
     meta_start = time.time()
-    while not handle.has_metadata():
+    last_kick = meta_start
+    while not handle.status().has_metadata:
+        if cancel_event is not None and cancel_event.is_set():
+            log_status(item_id, "Cancelled")
+            ses.remove_torrent(handle)
+            return False
         s = handle.status()
         if not item_id:
             print(f"\rPeers: {s.num_peers} | State: fetching metadata...", end="", flush=True)
         log_status(item_id, "Fetching metadata", peers=s.num_peers, eta="Fetching Metadata")
-        if time.time() - meta_start > 120:
+        now = time.time()
+        if s.num_peers == 0 and now - last_kick >= 12:
+            try:
+                handle.force_reannounce()
+                handle.force_dht_announce()
+            except Exception:
+                pass
+            last_kick = now
+        if now - meta_start > meta_timeout:
             if not item_id:
                 print("\n\033[1;31m[!] Metadata fetch timed out (no seeders). Skipping...\033[0m")
             log_status(item_id, "Metadata Timeout")
             ses.remove_torrent(handle)
             return False
-        time.sleep(1)
-        
-    tor_info = handle.get_torrent_info()
-    total_size = tor_info.total_size()
+        time.sleep(0.35)
+
+    tor_info = handle.torrent_file()
+    _apply_video_only_priorities(handle, tor_info)
+    if sequential:
+        video_path = _apply_streaming_piece_priorities(handle, tor_info, staging_dir)
+        if video_path and on_video_ready is not None:
+            try:
+                on_video_ready(video_path)
+            except Exception as e:
+                logger.debug("on_video_ready callback failed: %s", e)
+
+    total_size = handle.status().total_wanted or tor_info.total_size()
     if not item_id:
         print(f"\n\033[1;32m[+] Connected! Downloading: {tor_info.name()} ({format_size(total_size)})\033[0m")
     log_status(item_id, "Downloading", progress=0.0, speed=0.0, peers=0, eta="Unknown")
-    
+
     last_print = 0
     stuck_start = None
     try:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                log_status(item_id, "Cancelled")
+                handle.pause()
+                ses.remove_torrent(handle)
+                return False
             s = handle.status()
-            progress = s.progress * 100
+            wanted = s.total_wanted or total_size
+            done = s.total_wanted_done if s.total_wanted > 0 else s.total_done
+            progress = (done / wanted) * 100.0 if wanted > 0 else (s.progress * 100.0)
             speed = s.download_rate / (1024 * 1024)
             peers = s.num_peers
-            done = s.total_done
-            
+
             # ETA Calculation
-            remaining_bytes = total_size - done
+            remaining_bytes = max(0, wanted - done)
             if s.download_rate > 0:
                 eta_sec = remaining_bytes / s.download_rate
                 hours = int(eta_sec // 3600)
@@ -460,27 +763,27 @@ def download_torrent(info_hash, torrent_name, target_dir, staging_dir, item_id=N
                     eta_str = f"{seconds}s"
             else:
                 eta_str = "Unknown"
-                
-            # Self healing (0 speed for 60s)
-            if s.state == lt.torrent_status.downloading and speed == 0:
+
+            # Self healing (stalled / crawling swarm)
+            if s.state == lt.torrent_status.downloading and s.download_rate < stall_floor:
                 if stuck_start is None:
                     stuck_start = time.time()
-                elif time.time() - stuck_start > 240:
+                elif time.time() - stuck_start > stall_timeout:
                     if not item_id:
-                        print("\n\033[1;31m[!] Download stuck with 0 speed for 60 seconds. Skipping...\033[0m")
-                    log_status(item_id, "Stuck 0 Speed")
+                        print(f"\n\033[1;31m[!] Download stalled for {stall_timeout}s. Skipping...\033[0m")
+                    log_status(item_id, "Stalled")
                     ses.remove_torrent(handle)
                     return False
             else:
                 stuck_start = None
-                
-            if time.time() - last_print >= 1.5:
+
+            if time.time() - last_print >= 1.0:
                 if not item_id:
                     print(f"\rProgress: {progress:.2f}% | Speed: {speed:.2f} MB/s | Peers: {peers} | Done: {format_size(done)} | ETA: {eta_str}", end="", flush=True)
                 last_print = time.time()
                 log_status(item_id, "Downloading", progress=progress, speed=speed, peers=peers, eta=eta_str)
-                        
-            if s.state == lt.torrent_status.seeding or progress >= 100.0:
+
+            if s.is_finished or s.state == lt.torrent_status.seeding or progress >= 100.0:
                 if not item_id:
                     print("\n\033[1;32m[+] Download finished!\033[0m")
                 log_status(item_id, "Finished", progress=100.0, speed=0.0, eta="0s")
@@ -492,9 +795,9 @@ def download_torrent(info_hash, torrent_name, target_dir, staging_dir, item_id=N
         log_status(item_id, "Cancelled")
         ses.remove_torrent(handle)
         return False
-        
+
     handle.pause()
-    time.sleep(1.5)
+    time.sleep(0.5)
     ses.remove_torrent(handle)
     return True
 
@@ -984,83 +1287,187 @@ def process_queue_loop():
     finally:
         release_lock()
 
-def download_queue_item_thread(item):
+def download_with_failover(
+    candidates,
+    dest_workspace,
+    dest_dir,
+    is_movie=False,
+    item_id=None,
+    sequential=False,
+    cancel_event=None,
+    on_video_ready=None,
+):
+    """Try primary torrent and automatically fail over to backup candidates if stalled/dead."""
+    total_cands = len(candidates)
+    for idx, cand in enumerate(candidates):
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        ih = cand['info_hash']
+        tname = cand.get('name') or cand.get('torrent_name') or ih
+        extra_tr = cand.get('trackers') or []
+        staging = cand.get('staging_dir') or get_staging_dir(dest_workspace, ih, item_id)
+        has_more = (idx + 1) < total_cands
+        if idx > 0:
+            log_status(item_id, f"Switching to backup swarm ({idx + 1}/{total_cands})")
+        ok = download_torrent(
+            ih,
+            tname,
+            dest_dir,
+            staging,
+            item_id=item_id,
+            sequential=sequential,
+            cancel_event=cancel_event,
+            extra_trackers=extra_tr,
+            has_backups=has_more,
+            on_video_ready=on_video_ready,
+        )
+        if ok:
+            log_status(item_id, "Organizing files")
+            if post_process_files(staging, dest_dir, is_movie=is_movie, item_id=item_id):
+                log_status(item_id, "Finished")
+                return True
+    return False
+
+
+def download_queue_item_thread(item, cancel_event=None, on_video_ready=None):
     item_id = item['id']
-    global_results[item_id] = False
+    with _state_lock:
+        global_results[item_id] = False
     dest_dir = item['dest_dir']
     is_movie = item.get('is_movie', False)
-    
+    sequential = bool(item.get('sequential', False))
+
     episodes = item.get('episodes', [])
     if episodes:
-        log_status(item_id, f"Processing show (0/{len(episodes)} episodes)")
-        all_success = True
-        
-        for idx, ep in enumerate(episodes, 1):
+        total_eps = len(episodes)
+        log_status(item_id, f"Downloading show (0/{total_eps} episodes, 3x parallel)")
+        completed_count = [0]
+        count_lock = threading.Lock()
+
+        def _dl_episode(ep):
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             ep_season = ep['season']
             ep_num = ep['number']
-            
-            already_done = False
             for ext in ['.mp4', '.mkv', '.avi', '.m4v', '.mov']:
                 season_folder = f"Season {ep_season:02d}"
                 if os.path.exists(os.path.join(dest_dir, season_folder, f"S_{ep_season:02d}_E_{ep_num:02d}{ext}")):
-                    already_done = True
-                    break
-            if already_done:
-                continue
-                
-            log_status(item_id, f"Searching S{ep_season:02d}E{ep_num:02d}")
-            ep_torrent = search_engine.find_best_episode_torrent(item['title'], ep_season, ep_num, imdb_id=item.get('imdb_id'))
-            
-            if ep_torrent:
-                staging_ep = os.path.join(item['dest_workspace'], f"staging_temp_ep_{ep_season:02d}_{ep_num:02d}_{item_id}")
-                log_status(item_id, f"Downloading S{ep_season:02d}E{ep_num:02d}")
-                success = download_torrent(ep_torrent['info_hash'], ep_torrent['name'], dest_dir, staging_ep, item_id=item_id)
-                if success:
-                    log_status(item_id, f"Organizing S{ep_season:02d}E{ep_num:02d}")
-                    if post_process_files(staging_ep, dest_dir, is_movie=False, item_id=item_id):
-                        log_status(item_id, f"Finished S{ep_season:02d}E{ep_num:02d} ({idx}/{len(episodes)} episodes)")
-                    else:
+                    with count_lock:
+                        completed_count[0] += 1
+                    return True
+
+            cands = search_engine.find_best_episode_torrent(
+                item['title'], ep_season, ep_num, all_candidates=True, imdb_id=item.get('imdb_id')
+            )
+            if not cands:
+                return False
+            if isinstance(cands, dict):
+                cands = [cands]
+            ok = download_with_failover(
+                cands[:3],
+                item['dest_workspace'],
+                dest_dir,
+                is_movie=False,
+                item_id=item_id,
+                cancel_event=cancel_event,
+            )
+            if ok:
+                with count_lock:
+                    completed_count[0] += 1
+                    done_n = completed_count[0]
+                log_status(
+                    item_id,
+                    f"Episodes: {done_n}/{total_eps} done",
+                    progress=(done_n / total_eps) * 100.0,
+                )
+            return ok
+
+        all_success = True
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futs = [executor.submit(_dl_episode, ep) for ep in episodes]
+            for fut in as_completed(futs):
+                try:
+                    if not fut.result():
                         all_success = False
-                else:
+                except Exception as e:
+                    logger.error("Episode worker error: %s", e)
                     all_success = False
-            else:
-                all_success = False
-                
-        global_results[item_id] = all_success
+
+        with _state_lock:
+            global_results[item_id] = all_success
         return all_success
 
     elif item.get('season_packs'):
         season_packs = item.get('season_packs', [])
-        log_status(item_id, f"Processing show (0/{len(season_packs)} seasons)")
-        all_success = True
-        for idx, pack in enumerate(season_packs, 1):
+        total_packs = len(season_packs)
+        log_status(item_id, f"Downloading show (0/{total_packs} seasons, parallel)")
+        completed_count = [0]
+        count_lock = threading.Lock()
+
+        def _dl_pack(pack):
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             s_num = pack['season']
-            staging_season = os.path.join(item['dest_workspace'], f"staging_temp_s_{s_num:02d}_{item_id}")
-            log_status(item_id, f"Downloading Season {s_num:02d} ({idx}/{len(season_packs)})")
-            success = download_torrent(pack['info_hash'], pack['name'], dest_dir, staging_season, item_id=item_id)
-            if success:
-                log_status(item_id, f"Organizing Season {s_num:02d}")
-                if post_process_files(staging_season, dest_dir, is_movie=False, item_id=item_id):
-                    log_status(item_id, f"Finished Season {s_num:02d} ({idx}/{len(season_packs)})")
-                else:
+            staging_season = get_staging_dir(item['dest_workspace'], pack['info_hash'], f"s_{s_num:02d}_{item_id}")
+            ok = download_torrent(
+                pack['info_hash'],
+                pack['name'],
+                dest_dir,
+                staging_season,
+                item_id=item_id,
+                cancel_event=cancel_event,
+                extra_trackers=pack.get('trackers'),
+            )
+            if ok and post_process_files(staging_season, dest_dir, is_movie=False, item_id=item_id):
+                with count_lock:
+                    completed_count[0] += 1
+                    done_n = completed_count[0]
+                log_status(
+                    item_id,
+                    f"Seasons: {done_n}/{total_packs} done",
+                    progress=(done_n / total_packs) * 100.0,
+                )
+                return True
+            return False
+
+        all_success = True
+        with ThreadPoolExecutor(max_workers=min(3, total_packs)) as executor:
+            futs = [executor.submit(_dl_pack, p) for p in season_packs]
+            for fut in as_completed(futs):
+                try:
+                    if not fut.result():
+                        all_success = False
+                except Exception as e:
+                    logger.error("Season pack worker error: %s", e)
                     all_success = False
-            else:
-                all_success = False
-        global_results[item_id] = all_success
+
+        with _state_lock:
+            global_results[item_id] = all_success
         return all_success
-        
+
     else:
-        info_hash = item['info_hash']
-        torrent_name = item['torrent_name']
-        staging_dir = item['staging_dir']
-        log_status(item_id, "Connecting to peers")
-        success = download_torrent(info_hash, torrent_name, dest_dir, staging_dir, item_id=item_id)
-        if success:
-            log_status(item_id, "Organizing files")
-            success = post_process_files(staging_dir, dest_dir, is_movie=is_movie, item_id=item_id)
-            if success:
-                log_status(item_id, "Finished")
-        global_results[item_id] = success
+        primary = {
+            'info_hash': item['info_hash'],
+            'name': item['torrent_name'],
+            'trackers': item.get('trackers') or [],
+            'staging_dir': item.get('staging_dir') or get_staging_dir(item['dest_workspace'], item['info_hash'], item_id),
+        }
+        candidates = [primary]
+        for b in (item.get('candidates') or []):
+            if b.get('info_hash') and b['info_hash'] != primary['info_hash']:
+                candidates.append(b)
+        success = download_with_failover(
+            candidates,
+            item['dest_workspace'],
+            dest_dir,
+            is_movie=is_movie,
+            item_id=item_id,
+            sequential=sequential,
+            cancel_event=cancel_event,
+            on_video_ready=on_video_ready,
+        )
+        with _state_lock:
+            global_results[item_id] = success
         return success
 
 
@@ -1099,7 +1506,8 @@ def load_config():
     try:
         with open(config_path, 'r') as f:
             return json.load(f)
-    except:
+    except Exception as e:
+        logger.debug("Could not load config: %s", e)
         return {}
 
 def save_config(config):
@@ -1274,8 +1682,8 @@ def run_vlc_upload(target_name=None):
         if os.path.exists(failed_log_path):
             try:
                 os.remove(failed_log_path)
-            except:
-                pass
+            except OSError as e:
+                logger.debug("Could not remove failed_uploads.json: %s", e)
         print(f"\n\033[1;32m[+] All uploads completed successfully!\033[0m")
 
 
@@ -1361,15 +1769,15 @@ def run_vlc_retry():
         try:
             with open(failed_log_path, 'w') as f:
                 json.dump({'vlc_ip': vlc_ip, 'files': still_failed}, f, indent=2)
-        except:
-            pass
+        except OSError as e:
+            logger.debug("Could not write failed_uploads.json: %s", e)
         print(f"\n\033[1;33m[!] {len(still_failed)} file(s) still failed. Run \033[1;36mdownloadcc vlc retry\033[1;33m again.\033[0m")
     else:
         if os.path.exists(failed_log_path):
             try:
                 os.remove(failed_log_path)
-            except:
-                pass
+            except OSError as e:
+                logger.debug("Could not remove failed_uploads.json: %s", e)
         print(f"\n\033[1;32m[+] All retried files uploaded successfully!\033[0m")
 
 
