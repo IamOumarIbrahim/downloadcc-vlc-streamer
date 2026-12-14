@@ -15,10 +15,10 @@
 
 ## What it does
 
-- **Desktop interface:** Manage search, download queues, and local wireless transfers in a three-tab Graphical User Interface (GUI).
-- **Fast parallel search:** Query multiple indexers concurrently with strict timeouts to eliminate hanging searches.
-- **High-throughput torrent engine:** Download video files with warm Distributed Hash Table (DHT) persistence, TCP preference, and automatic junk filtering.
-- **Wireless VLC streaming and transfer:** Stream in-progress downloads via HTTP partial content or transfer completed files directly to VLC over local Wi-Fi.
+- **Desktop interface:** Manage search, download queues, and wireless transfers.
+- **Parallel search:** Query multiple indexers concurrently with strict timeouts.
+- **Torrent engine:** High-throughput video downloads with automatic junk filtering.
+- **VLC streaming:** Stream active downloads or transfer files wirelessly.
 
 ## Quick start
 
